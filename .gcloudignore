@@ -1,0 +1,13 @@
+**
+!Dockerfile
+!requirements.txt
+!job.py
+!processing.py
+!crawler.py
+!excel_utils.py
+!prompts/
+!prompts/classify_translate.md
+!schemas/
+!schemas/article_result.json
+!templates/
+!templates/news_format.json

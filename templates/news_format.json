@@ -1,0 +1,8 @@
+{
+  "category_header": "({category})",
+  "item": ". {title_ko}\n{title_zh}\n{url}",
+  "header_separator": "\n\n",
+  "item_separator": "\n\n",
+  "section_separator": "\n\n",
+  "ending": "\n"
+}
