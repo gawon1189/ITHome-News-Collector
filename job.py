@@ -10,13 +10,13 @@ import ssl
 import tempfile
 import uuid
 from datetime import date, datetime, timedelta
-from email.message import EmailMessage
-from email.utils import formatdate
 from pathlib import Path
 
 import requests
 import crawler
 import processing as p
+from brand_dictionary import load_brands, with_brands, apply_brands
+from mail_view import render_email, make_message
 
 # 선택 사항: 환경변수 대신 직접 지정하려면 버킷 이름만 입력하세요(gs:// 제외).
 GCS_BUCKET = ""
@@ -84,7 +84,7 @@ class OpenAI(p.ArticleTranslator):
                        instructions=prompt, input=p.article_request(articles), store=False,
                        text={"format": {"type": "json_schema", "name": "article_result",
                                         "strict": True, "schema": json.loads(schema_text)}})
-        # 기존 MD 지침만 사용합니다. 검색 도구·추가 검색 프롬프트는 넣지 않습니다.
+        # MD 지침과 브랜드 사전을 사용합니다. 웹 검색 도구는 연결하지 않습니다.
         try:
             response = requests.post("https://api.openai.com/v1/responses",
                 headers={"Authorization": f"Bearer {self.key}"}, json=payload,
@@ -120,7 +120,7 @@ def check_source(manifest, rows, day):
             and all(start <= datetime.fromisoformat(a["published_at"]) < end for a in rows))
 
 
-def build_report(store, day, workspace):
+def build_report(store, day, workspace, *, publish=True, refresh=False):
     run = uuid.uuid4().hex
     raw = workspace / "raw"
     rc = crawler.main(["--date", day, "--output", str(raw)])
@@ -133,7 +133,8 @@ def build_report(store, day, workspace):
         return None
     output = workspace / "result"
     output.mkdir()
-    prompt = (p.ROOT / "prompts/classify_translate.md").read_text()
+    brands = load_brands()
+    prompt = with_brands((p.ROOT / "prompts/classify_translate.md").read_text(), brands)
     schema = (p.ROOT / "schemas/article_result.json").read_text()
     template = p.read_template(p.ROOT / "templates/news_format.json")
     runner = OpenAI()
@@ -141,7 +142,7 @@ def build_report(store, day, workspace):
     keys = {a['id']: p.cache_key(a, prompt, schema, runner.model, runner.effort, 'openai-responses-v1') for a in rows}
     for article in rows:
         try:
-            cached = store.read_json(f"cache/{keys[article['id']]}.json")
+            cached = None if refresh else store.read_json(f"cache/{keys[article['id']]}.json")
             if cached is not None:
                 answers[article['id']] = p.validate_result(cached, article['id'])
                 continue
@@ -166,6 +167,7 @@ def build_report(store, day, workspace):
                    "title_ko": answers[a['id']]['title_ko'],
                    "classification_reason": answers[a['id']]['reason'],
                    "processing_cache_key": keys[a['id']]} for a in rows if a['id'] in answers]
+    translated = p.ordered(apply_brands(translated, brands))
     complete = len(translated) == len(rows) and not errors
     prefix = f"results/{day}/{run}"
     p.dump(output / "manifest.json", dict(date=day, complete=complete, source_manifest=manifest,
@@ -174,18 +176,78 @@ def build_report(store, day, workspace):
     p.atomic_text(output / "prompt_used.md", prompt)
     p.atomic_text(output / "schema_used.json", schema)
     p.dump(output / "template_used.json", template)
+    p.dump(output / "brands_used.json", brands)
     p.atomic_text(output / "classified.jsonl", ''.join(json.dumps(a, ensure_ascii=False)+'\n' for a in translated))
     suffix = '' if complete else '.partial'
     p.atomic_text(output / f"news{suffix}.txt", p.render_news(translated, template))
     p.export_xlsx(output / f"classified{suffix}.xlsx", translated)
+    if complete:
+        write_mail_views(output, day, translated)
     upload_tree(store, output, prefix)
     if not complete:
         LOG.error("Incomplete translation: %s/%s; no daily email", len(translated), len(rows))
         return None
-    report = dict(date=day, prefix=prefix, complete=True,
-                  hashes={name: digest_bytes((output/name).read_bytes()) for name in ('news.txt', 'classified.xlsx')})
-    store.json(f"state/reports/{day}.json", report)
+    return save_report(store, day, run, prefix, output, publish=publish)
+
+
+def write_mail_views(output, day, rows):
+    text, html = render_email(day, rows)
+    p.atomic_text(output / "email.txt", text)
+    p.atomic_text(output / "email.html", html)
+
+
+def save_report(store, day, run, prefix, output, *, publish=False, parent=None):
+    names = ("news.txt", "classified.xlsx", "classified.jsonl", "email.txt", "email.html", "manifest.json")
+    report = dict(date=day, report_id=run, prefix=prefix, complete=True, parent=parent,
+                  created_at=datetime.now(p.CHINA).isoformat(),
+                  hashes={name: digest_bytes((output / name).read_bytes()) for name in names})
+    store.json(f"state/revisions/{day}/{run}.json", report, 0)
+    if publish:
+        store.json(f"state/reports/{day}.json", report)
+    LOG.info("Report ready: report_id=%s preview=%s/email.html (email not sent by generation)", run, prefix)
     return report
+
+
+def report_file(store, report, name):
+    data = store.get(f"{report['prefix']}/{name}")
+    expected = report.get("hashes", {}).get(name)
+    if data is None or (expected is not None and digest_bytes(data) != expected):
+        raise ValueError(f"Saved report missing or checksum mismatch: {name}")
+    return data
+
+
+def render_report(store, day, report, workspace):
+    """Reformat saved classifications without crawling or invoking a model."""
+    if not report or report.get("complete") is not True or report.get("date") != day:
+        raise ValueError("No complete saved report for date")
+    output = workspace / "result"
+    output.mkdir()
+    p.atomic_text(output / "classified.jsonl", report_file(store, report, "classified.jsonl").decode("utf-8"))
+    rows = p.read_articles(output / "classified.jsonl")
+    for row in rows:
+        result = p.validate_result(dict(article_id=row["id"], category=row["category"],
+            title_ko=row["title_ko"], reason=row["classification_reason"]), row["id"])
+        row["title_ko"] = result["title_ko"]
+    manifest = json.loads(report_file(store, report, "manifest.json"))
+    if (manifest.get("completed_count") != len(rows) or manifest.get("input_count") != len(rows)
+            or not check_source(manifest.get("source_manifest", {}), rows, day)):
+        raise ValueError("Saved classification is incomplete")
+    brands = load_brands()
+    rows = p.ordered(apply_brands(rows, brands))
+    template = p.read_template(p.ROOT / "templates/news_format.json")
+    run = uuid.uuid4().hex
+    prefix = f"results/{day}/{run}"
+    p.dump(output / "manifest.json", {**manifest, "rendered_from": report["prefix"], "render_only": True})
+    for name in ("prompt_used.md", "schema_used.json"):
+        p.atomic_text(output / name, report_file(store, report, name).decode("utf-8"))
+    p.dump(output / "template_used.json", template)
+    p.dump(output / "brands_used.json", brands)
+    p.atomic_text(output / "classified.jsonl", ''.join(json.dumps(a, ensure_ascii=False)+'\n' for a in rows))
+    p.atomic_text(output / "news.txt", p.render_news(rows, template))
+    p.export_xlsx(output / "classified.xlsx", rows)
+    write_mail_views(output, day, rows)
+    upload_tree(store, output, prefix)
+    return save_report(store, day, run, prefix, output, parent=report["prefix"])
 
 
 def digest_bytes(data):
@@ -200,17 +262,8 @@ def recipients():
     return values
 
 
-def smtp_send(recipient, day, files, message_id):
-    msg = EmailMessage()
-    msg['From'] = required('MAIL_FROM')
-    msg['To'] = recipient
-    msg['Subject'] = f"[ITHome] {day} 자동차 뉴스"
-    msg['Date'] = formatdate(localtime=False)
-    msg['Message-ID'] = message_id
-    msg.set_content(files['news.txt'].decode('utf-8'))
-    for name, data in files.items():
-        subtype = 'vnd.openxmlformats-officedocument.spreadsheetml.sheet' if name.endswith('.xlsx') else 'octet-stream'
-        msg.add_attachment(data, maintype='application', subtype=subtype, filename=name)
+def smtp_send(recipient, day, files, message_id, revised=False):
+    msg = make_message(required('MAIL_FROM'), recipient, day, files, message_id, revised)
     host, port = required('SMTP_HOST'), int(required('SMTP_PORT'))
     mode = os.environ.get('SMTP_SECURITY', 'ssl')
     context = ssl.create_default_context()
@@ -228,7 +281,7 @@ def smtp_send(recipient, day, files, message_id):
         connection.close()
 
 
-def deliver(store, day, report, targets, edition='daily'):
+def deliver(store, day, report, targets, edition='daily', revised=False):
     if not report or report.get('complete') is not True or report.get('date') != day:
         raise ValueError('No complete saved report for date')
     files = {}
@@ -237,11 +290,16 @@ def deliver(store, day, report, targets, edition='daily'):
         if data is None or digest_bytes(data) != report['hashes'][name]:
             raise ValueError('Saved report missing or checksum mismatch')
         files[name] = data
+    for name in ('email.txt', 'email.html'):
+        if name in report['hashes']:
+            files[name] = report_file(store, report, name)
     uncertain = False
     for recipient in targets:
         key = f"state/mail/{day}/{digest(edition)}/{digest(recipient)}.json"
         existing = store.read_json(key)
         if existing:
+            if existing.get('report') != report['prefix']:
+                raise ValueError('This send ID belongs to another report; use a new --resend-id')
             if existing.get('status') == 'sent':
                 LOG.info('Already sent recipient_hash=%s', digest(recipient)[:12])
             else:
@@ -259,7 +317,7 @@ def deliver(store, day, report, targets, edition='daily'):
                 continue
             raise
         try:
-            smtp_send(recipient, day, files, message_id)
+            smtp_send(recipient, day, files, message_id, revised=revised)
             store.json(key, {**state, 'status': 'sent', 'sent_at': datetime.now(p.CHINA).isoformat()}, generation)
             LOG.info('SMTP accepted recipient_hash=%s', digest(recipient)[:12])
         except Exception as exc:
@@ -272,23 +330,38 @@ def deliver(store, day, report, targets, edition='daily'):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--date', help='China calendar date; default yesterday')
-    parser.add_argument('--mode', choices=['daily', 'resend'], default='daily')
+    parser.add_argument('--mode', choices=['daily', 'resend', 'rebuild', 'render', 'preview'], default='daily')
     parser.add_argument('--resend-id', help='Explicit new send edition, e.g. approved-20261123-1')
+    parser.add_argument('--report-id', help='Saved revision ID printed by rebuild/render')
+    parser.add_argument('--refresh', action='store_true', help='Rebuild: bypass translation cache')
+    parser.add_argument('--output', type=Path, help='Preview: local output directory')
     args = parser.parse_args(argv)
-    if args.mode == 'resend' and not args.date:
-        parser.error('resend requires --date')
+    if args.mode != 'daily' and not args.date:
+        parser.error('This mode requires --date')
+    if args.report_id and (args.mode not in ('resend', 'render', 'preview') or not re.fullmatch(r'[0-9a-f]{32}', args.report_id)):
+        parser.error('--report-id requires resend/render/preview and a 32-character revision ID')
+    if args.mode == 'resend' and args.report_id and not args.resend_id:
+        parser.error('Sending a revision requires an explicit --resend-id')
+    if args.refresh and args.mode != 'rebuild':
+        parser.error('--refresh requires --mode rebuild')
+    if args.output and args.mode != 'preview':
+        parser.error('--output requires --mode preview')
     if args.resend_id and args.mode != 'resend':
         parser.error('--resend-id requires --mode resend')
     day = args.date or (datetime.now(p.CHINA).date()-timedelta(days=1)).isoformat()
     if date.fromisoformat(day).isoformat() != day or date.fromisoformat(day) >= datetime.now(p.CHINA).date():
         raise ValueError('Date must be a completed China calendar day')
-    targets = recipients()
-    for name in ('SMTP_HOST', 'SMTP_PORT', 'SMTP_USER', 'SMTP_PASSWORD'):
-        required(name)
-    if os.environ.get('SMTP_SECURITY', 'ssl') not in ('ssl', 'starttls'):
-        raise ValueError('SMTP_SECURITY must be ssl or starttls')
-    if not 1 <= int(required('SMTP_PORT')) <= 65535:
-        raise ValueError('Invalid SMTP_PORT')
+    targets = []
+    if args.mode in ('daily', 'resend'):
+        targets = recipients()
+        if not targets:
+            raise ValueError('MAIL_TO requires at least one recipient')
+        for name in ('SMTP_HOST', 'SMTP_PORT', 'SMTP_USER', 'SMTP_PASSWORD'):
+            required(name)
+        if os.environ.get('SMTP_SECURITY', 'ssl') not in ('ssl', 'starttls'):
+            raise ValueError('SMTP_SECURITY must be ssl or starttls')
+        if not 1 <= int(required('SMTP_PORT')) <= 65535:
+            raise ValueError('Invalid SMTP_PORT')
     store = Store()
     lock = f'state/locks/{day}.json'
     try:
@@ -300,14 +373,36 @@ def main(argv=None):
             return 4
         raise
     try:
-        report = store.read_json(f'state/reports/{day}.json')
-        if report is None and args.mode == 'daily':
+        key = f'state/revisions/{day}/{args.report_id}.json' if args.report_id else f'state/reports/{day}.json'
+        report = store.read_json(key)
+        if args.mode == 'rebuild' or (report is None and args.mode == 'daily'):
             with tempfile.TemporaryDirectory() as tmp:
-                report = build_report(store, day, Path(tmp))
+                report = build_report(store, day, Path(tmp), publish=args.mode == 'daily', refresh=args.refresh)
         if report is None:
             LOG.error('No complete report; email not sent')
             return 2
-        return deliver(store, day, report, targets, args.resend_id or 'daily')
+        if report.get('complete') is not True or report.get('date') != day:
+            raise ValueError('Invalid saved report')
+        if args.mode == 'render':
+            with tempfile.TemporaryDirectory() as tmp:
+                report = render_report(store, day, report, Path(tmp))
+        if args.mode in ('rebuild', 'render'):
+            print(json.dumps(dict(report_id=report['report_id'], prefix=report['prefix'],
+                                 preview=report['prefix']+'/email.html', sent=False), ensure_ascii=False, indent=2))
+            return 0
+        if args.mode == 'preview':
+            output = (args.output or Path('previews')) / day / (report.get('report_id') or 'original')
+            output.mkdir(parents=True, exist_ok=True)
+            for name in ('news.txt', 'classified.xlsx', 'email.txt', 'email.html'):
+                if name in report['hashes']:
+                    (output / name).write_bytes(report_file(store, report, name))
+            if 'email.html' not in report['hashes']:
+                files = {name: (output/name).read_bytes() for name in ('news.txt', 'classified.xlsx')}
+                msg = make_message('preview@example.invalid', 'preview@example.invalid', day, files, '<preview>')
+                p.atomic_text(output / 'email.html', msg.get_body(preferencelist=('html',)).get_content())
+            print(f"Preview saved: {output.resolve() / 'email.html'} (no email sent)")
+            return 0
+        return deliver(store, day, report, targets, args.resend_id or 'daily', revised=bool(args.report_id))
     finally:
         store.delete(lock, generation)
 

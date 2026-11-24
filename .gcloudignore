@@ -11,3 +11,7 @@
 !schemas/article_result.json
 !templates/
 !templates/news_format.json
+!brand_dictionary.py
+!mail_view.py
+!config/
+!config/brands.json

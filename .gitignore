@@ -1,0 +1,13 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+!.env.example
+.news_cache*/
+runs/
+processed*/
+previews/
+work/
+*.log

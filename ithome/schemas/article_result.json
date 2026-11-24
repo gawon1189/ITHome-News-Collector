@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "properties": {
+    "article_id": {"type": "string"},
+    "category": {"type": "string", "enum": ["신차 출시", "출시 예정", "업계 동향", "제외"]},
+    "title_ko": {"type": "string"},
+    "reason": {"type": "string"}
+  },
+  "required": ["article_id", "category", "title_ko", "reason"],
+  "additionalProperties": false
+}
