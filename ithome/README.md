@@ -68,6 +68,15 @@ python crawler.py --date 2026-11-22 --download-images
 
 시간대는 `Asia/Shanghai (UTC+8)`입니다. 당일 수집은 실행 시점까지의 중간 집계입니다. 수집 폴더에는 `articles.jsonl`, `articles.xlsx`, 원본 `html/`, 수집 상태·오류 파일이 저장됩니다. 다음 단계 입력은 `articles.jsonl` 또는 수집 폴더를 권장합니다.
 
+
+### 접근할 수 없는 기사 링크
+
+기사 본문 요청이 HTTP **404(Not Found)·410(Gone)**을 반환하면 해당 기사만 건너뛰고 나머지를 수집합니다. 이 경우 같은 링크를 즉시 재시도하지 않으며, 다른 오류가 없으면 수집은 성공으로 종료합니다.
+
+- 건너뛴 URL·기사 ID·HTTP 상태는 수집 폴더의 `skipped_articles.json`, `manifest.json`의 `skipped_articles`·`skipped_count`, `articles.xlsx`의 `Skipped` 시트에서 확인합니다.
+- 건너뛴 기사는 번역 입력에 넣지 않습니다. 타임아웃·403·429·5xx·본문 파싱 실패·목록 수집 오류는 계속 실제 오류로 처리합니다.
+- 모든 링크가 404·410이면 수집은 0건으로 끝납니다. 로컬 번역기는 빈 입력을 처리하지 않으므로 기록을 확인하세요.
+
 ## 3. 새 기사 갱신 / 실패 재개
 
 | 하고 싶은 일 | 사용할 옵션 |

@@ -114,9 +114,11 @@ class Client:
                 response.raise_for_status()
                 response.encoding = "utf-8"
                 return response
-            except requests.RequestException:
+            except requests.RequestException as exc:
                 self.last = time.monotonic()
-                if attempt == self.retries:
+                # Missing/gone resources will not recover through immediate retries.
+                status = exc.response.status_code if exc.response is not None else None
+                if status in (404, 410) or attempt == self.retries:
                     raise
                 time.sleep(min(30, 2 ** (attempt + 1)))
         raise RuntimeError("unreachable")
@@ -168,7 +170,7 @@ def discover(client: Client, start: datetime, end: datetime, max_pages: int,
     return candidates, "max_pages_reached", max_pages
 
 
-def write_xlsx(path: Path, articles: list, images: list, errors: list, manifest: dict):
+def write_xlsx(path: Path, articles: list, images: list, errors: list, manifest: dict, skipped=None):
     wb = Workbook()
     wb.remove(wb.active)
     split_bodies = [excel_chunks(a["body_zh"]) for a in articles]
@@ -186,6 +188,9 @@ def write_xlsx(path: Path, articles: list, images: list, errors: list, manifest:
               ("Errors", ["stage", "url", "error"], [[e.get(k, "") for k in ("stage", "url", "error")] for e in errors]),
               ("Run", ["key", "value"], [[k, json.dumps(v, ensure_ascii=False) if isinstance(v, (list, dict)) else v]
                                           for k, v in manifest.items()])]
+    if skipped:
+        tables.append(("Skipped", ["article_id", "url", "http_status", "reason"],
+                       [[s[k] for k in ("article_id", "url", "http_status", "reason")] for s in skipped]))
     for name, columns, records in tables:
         ws = wb.create_sheet(name)
         ws.append(columns)
@@ -245,7 +250,7 @@ def main(argv=None) -> int:
     out = args.output / datetime.now(TZ).strftime("%Y%m%d_%H%M%S_%f")
     cache = out / "html"
     cache.mkdir(parents=True)
-    errors, articles, images = [], [], []
+    errors, articles, images, skipped = [], [], [], []
     client = Client(args.delay, args.retries)
     items, reason, pages = discover(client, start, end, args.max_pages, errors, cache)
     for index, item in enumerate(items, 1):
@@ -259,6 +264,13 @@ def main(argv=None) -> int:
                 raise ValueError("Article timestamp outside requested range; list/detail mismatch")
             articles.append(article)
         except (requests.RequestException, ValueError, KeyError) as exc:
+            status = (exc.response.status_code if isinstance(exc, requests.HTTPError)
+                      and exc.response is not None else None)
+            if status in (404, 410):
+                skipped.append(dict(stage="article", article_id=item["id"], url=item["url"],
+                                    http_status=status, reason="Article unavailable (HTTP 404/410)"))
+                LOG.warning("Skipping unavailable article: HTTP %s %s", status, item["url"])
+                continue
             errors.append(dict(stage="article", url=item["url"], error=str(exc)))
             continue
         for seq, url in enumerate(article["image_urls"], 1):
@@ -284,12 +296,14 @@ def main(argv=None) -> int:
                     start_inclusive=start.isoformat(), end_exclusive=end.isoformat(),
                     generated_at=datetime.now(TZ).isoformat(), stop_reason=reason, list_pages=pages,
                     candidates=len(items), collected=len(articles), errors=len(errors),
+                    skipped_count=len(skipped), skipped_articles=skipped,
                     traversal_complete=complete, interval_closed=end <= datetime.now(TZ),
                     coverage_note="Latest-panel cursor traversal; deleted/hidden articles and server omissions cannot be verified.")
     (out / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     (out / "errors.json").write_text(json.dumps(errors, ensure_ascii=False, indent=2), encoding="utf-8")
+    (out / "skipped_articles.json").write_text(json.dumps(skipped, ensure_ascii=False, indent=2), encoding="utf-8")
     (out / "articles.jsonl").write_text("".join(json.dumps(a, ensure_ascii=False) + "\n" for a in articles), encoding="utf-8")
-    write_xlsx(out / "articles.xlsx", articles, images, errors, manifest)
+    write_xlsx(out / "articles.xlsx", articles, images, errors, manifest, skipped)
     print(json.dumps({"output": str(out.resolve()), **manifest}, ensure_ascii=False, indent=2))
     if not manifest["interval_closed"]:
         LOG.warning("Requested interval is still open; results reflect articles available at collection time.")

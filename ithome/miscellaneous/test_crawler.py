@@ -2,6 +2,8 @@ import tempfile
 import unittest
 import contextlib
 import io
+import json
+import requests
 from datetime import datetime
 from unittest.mock import Mock, patch
 import crawler
@@ -18,6 +20,68 @@ DETAIL = '''<h1>=测试标题</h1><span id="pubtime_baidu">2026/11/10 23:34:55</
 
 
 class Tests(unittest.TestCase):
+    def test_unavailable_article_is_skipped_and_audited(self):
+        for status in (404, 410):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                good = parse_list(CARD)[0]
+                bad = {**good, "id": "1034019", "url": "https://www.ithome.com/1/034/019.htm"}
+                response = requests.Response()
+                response.status_code, response.url = status, bad["url"]
+                error = requests.HTTPError(f"HTTP {status}", response=response)
+                with patch.object(crawler, "discover", return_value=([bad, good], "crossed_start_boundary", 1)), \
+                        patch.object(crawler.Client, "request", side_effect=[error, Mock(text=DETAIL)]), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(crawler.main(["--date", "2026-11-10", "--output", tmp]), 0)
+                folder = next(Path(tmp).iterdir())
+                manifest = json.loads((folder / "manifest.json").read_text())
+                self.assertEqual((manifest["candidates"], manifest["collected"], manifest["skipped_count"], manifest["errors"]), (2, 1, 1, 0))
+                self.assertTrue(manifest["traversal_complete"])
+                self.assertEqual(json.loads((folder / "errors.json").read_text()), [])
+                skipped = json.loads((folder / "skipped_articles.json").read_text())
+                self.assertEqual(skipped, manifest["skipped_articles"])
+                self.assertEqual((skipped[0]["url"], skipped[0]["http_status"]), (bad["url"], status))
+                self.assertEqual(json.loads((folder / "articles.jsonl").read_text())["id"], good["id"])
+                wb = load_workbook(folder / "articles.xlsx")
+                self.assertEqual(wb["Skipped"]["C2"].value, status)
+                wb.close()
+
+    def test_other_article_failures_are_still_fatal(self):
+        errors = [requests.Timeout("timeout"), ValueError("changed HTML")]
+        for status in (403, 429, 500, 503):
+            response = requests.Response()
+            response.status_code = status
+            errors.append(requests.HTTPError(f"HTTP {status}", response=response))
+        for error in errors:
+            with self.subTest(error=str(error)), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(crawler, "discover", return_value=(parse_list(CARD), "crossed_start_boundary", 1)), \
+                    patch.object(crawler.Client, "request", side_effect=error), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(crawler.main(["--date", "2026-11-10", "--output", tmp]), 2)
+                manifest = json.loads(next(Path(tmp).glob("*/manifest.json")).read_text())
+                self.assertEqual(manifest["skipped_count"], 0)
+                self.assertEqual(manifest["errors"], 1)
+                self.assertFalse(manifest["traversal_complete"])
+
+    def test_missing_resources_are_not_retried_but_server_errors_are(self):
+        for status, calls in ((404, 1), (410, 1), (500, 3)):
+            with self.subTest(status=status), patch.object(crawler.time, "sleep"):
+                client = crawler.Client(0, 2)
+                response = requests.Response()
+                response.status_code = status
+                with patch.object(client.session, "request", return_value=response) as request:
+                    with self.assertRaises(requests.HTTPError):
+                        client.request("GET", "https://www.ithome.com/1/034/019.htm")
+                self.assertEqual(request.call_count, calls)
+
+    def test_list_404_still_fails_collection(self):
+        response = requests.Response()
+        response.status_code = 404
+        with tempfile.TemporaryDirectory() as tmp, patch.object(crawler.Client, "request", \
+                side_effect=requests.HTTPError("missing list", response=response)), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(crawler.main(["--date", "2026-11-10", "--output", tmp]), 2)
+            manifest = json.loads(next(Path(tmp).glob("*/manifest.json")).read_text())
+            self.assertEqual(manifest["stop_reason"], "list_error")
+            self.assertEqual(manifest["skipped_count"], 0)
+
     def test_open_interval_is_success_but_actual_error_is_failure(self):
         date = datetime.now(crawler.TZ).date().isoformat()
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):

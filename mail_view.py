@@ -8,11 +8,13 @@ from urllib.parse import urlparse
 CATEGORIES = ("신차 출시", "출시 예정", "업계 동향")
 
 
-def render_email(day, rows):
+def render_email(day, rows, skipped_count=0):
     included = [r for r in rows if r["category"] in CATEGORIES]
     counts = {category: sum(r["category"] == category for r in included) for category in CATEGORIES}
     summary = " · ".join(f"{category} {count}건" for category, count in counts.items())
     status = f"수집 {len(rows)}건 · 포함 {len(included)}건 · 제외 {len(rows)-len(included)}건"
+    if skipped_count:
+        status += f" · 접근 불가 링크 {skipped_count}건 건너뜀 (HTTP 404/410)"
     plain = [f"{day} 자동차 뉴스 (중국 시간)", status, summary, ""]
     html = ['<!doctype html><html lang="ko"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1"></head>'
@@ -22,6 +24,8 @@ def render_email(day, rows):
             f'<p style="color:#526176;line-height:1.7">중국 시간 기준<br>{escape(status)}<br>{escape(summary)}</p>']
     if not included:
         empty = "수집된 기사가 없습니다." if not rows else "수집 기사 중 자동차 뉴스에 포함할 기사가 없습니다."
+        if not rows and skipped_count:
+            empty = "목록에 기사가 있었지만 링크가 모두 HTTP 404/410을 반환해 수집할 수 없었습니다."
         plain.append(empty)
         html.append(f'<p style="padding:20px;background:white">{empty}</p>')
     for category in CATEGORIES:

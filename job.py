@@ -113,8 +113,14 @@ def upload_tree(store, local, prefix):
 def check_source(manifest, rows, day):
     start = crawler.boundary(day)
     end = start + timedelta(days=1)
+    skipped = manifest.get("skipped_articles", [])
+    if not isinstance(skipped, list) or any(not isinstance(s, dict) or s.get("stage") != "article"
+                                           or s.get("http_status") not in (404, 410) for s in skipped):
+        return False
     return (manifest.get("traversal_complete") is True and manifest.get("interval_closed") is True
             and manifest.get("errors") == 0 and manifest.get("collected") == len(rows)
+            and manifest.get("skipped_count", 0) == len(skipped)
+            and manifest.get("candidates", len(rows) + len(skipped)) == len(rows) + len(skipped)
             and manifest.get("start_inclusive") == start.isoformat()
             and manifest.get("end_exclusive") == end.isoformat()
             and all(start <= datetime.fromisoformat(a["published_at"]) < end for a in rows))
@@ -131,6 +137,9 @@ def build_report(store, day, workspace, *, publish=True, refresh=False):
     if rc != 0 or not check_source(manifest, rows, day):
         LOG.error("Incomplete collection: no daily email")
         return None
+    if manifest.get("skipped_count", 0):
+        LOG.warning("Continuing with %s collected articles; skipped %s unavailable links (HTTP 404/410)",
+                    len(rows), manifest["skipped_count"])
     output = workspace / "result"
     output.mkdir()
     brands = load_brands()
@@ -182,7 +191,7 @@ def build_report(store, day, workspace, *, publish=True, refresh=False):
     p.atomic_text(output / f"news{suffix}.txt", p.render_news(translated, template))
     p.export_xlsx(output / f"classified{suffix}.xlsx", translated)
     if complete:
-        write_mail_views(output, day, translated)
+        write_mail_views(output, day, translated, manifest.get("skipped_count", 0))
     upload_tree(store, output, prefix)
     if not complete:
         LOG.error("Incomplete translation: %s/%s; no daily email", len(translated), len(rows))
@@ -190,8 +199,8 @@ def build_report(store, day, workspace, *, publish=True, refresh=False):
     return save_report(store, day, run, prefix, output, publish=publish)
 
 
-def write_mail_views(output, day, rows):
-    text, html = render_email(day, rows)
+def write_mail_views(output, day, rows, skipped_count=0):
+    text, html = render_email(day, rows, skipped_count=skipped_count)
     p.atomic_text(output / "email.txt", text)
     p.atomic_text(output / "email.html", html)
 
@@ -245,7 +254,7 @@ def render_report(store, day, report, workspace):
     p.atomic_text(output / "classified.jsonl", ''.join(json.dumps(a, ensure_ascii=False)+'\n' for a in rows))
     p.atomic_text(output / "news.txt", p.render_news(rows, template))
     p.export_xlsx(output / "classified.xlsx", rows)
-    write_mail_views(output, day, rows)
+    write_mail_views(output, day, rows, manifest.get("source_manifest", {}).get("skipped_count", 0))
     upload_tree(store, output, prefix)
     return save_report(store, day, run, prefix, output, parent=report["prefix"])
 

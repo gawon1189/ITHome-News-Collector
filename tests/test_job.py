@@ -7,7 +7,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, Mock
+import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import job
@@ -59,6 +60,72 @@ def build(store, publish=True):
 
 
 class Tests(unittest.TestCase):
+    def test_missing_link_does_not_block_daily_translation_and_email(self):
+        for status in (404, 410, 500):
+            with self.subTest(status=status):
+                store = Store()
+                good = dict(id='1', url=ARTICLE['url'], list_timestamp=ARTICLE['published_at'])
+                bad = dict(id='1034019', url='https://www.ithome.com/1/034/019.htm', list_timestamp=ARTICLE['published_at'])
+                response = requests.Response()
+                response.status_code, response.url = status, bad['url']
+                error = requests.HTTPError(f'HTTP {status}', response=response)
+                env = dict(MAIL_TO='reader@example.com', MAIL_FROM='sender@example.com', SMTP_HOST='example.com',
+                           SMTP_PORT='465', SMTP_USER='test', SMTP_PASSWORD='test')
+                with patch.dict(os.environ, env, clear=True), patch.object(job, 'Store', return_value=store), \
+                        patch.object(job.crawler, 'discover', return_value=([bad, good], 'crossed_start_boundary', 1)), \
+                        patch.object(job.crawler.Client, 'request', side_effect=[error, Mock(text='detail')]), \
+                        patch.object(job.crawler, 'parse_article', return_value={**ARTICLE, 'image_urls': []}), \
+                        patch.object(job, 'OpenAI', return_value=Runner()) as backend, \
+                        patch.object(Runner, 'call_many', return_value=[ANSWER]) as translate, \
+                        patch.object(job, 'smtp_send') as send, contextlib.redirect_stdout(io.StringIO()):
+                    code = job.main(['--date', DAY])
+                if status == 500:
+                    self.assertEqual(code, 2)
+                    backend.assert_not_called()
+                    send.assert_not_called()
+                    self.assertIsNone(store.read_json(f'state/reports/{DAY}.json'))
+                    continue
+                self.assertEqual(code, 0)
+                self.assertEqual([r['id'] for r in translate.call_args.args[0]], ['1'])
+                self.assertEqual(send.call_count, 1)
+                report = store.read_json(f'state/reports/{DAY}.json')
+                manifest = store.read_json(report['prefix']+'/manifest.json')
+                self.assertEqual(manifest['source_manifest']['skipped_count'], 1)
+                skipped_key = next(k for k in store.data if k.startswith('raw/') and k.endswith('/skipped_articles.json'))
+                self.assertEqual(store.read_json(skipped_key)[0]['url'], bad['url'])
+                for name in ('email.txt', 'email.html'):
+                    self.assertIn('접근 불가 링크 1건 건너뜀', send.call_args.args[2][name].decode())
+                with tempfile.TemporaryDirectory() as tmp:
+                    rendered = job.render_report(store, DAY, report, Path(tmp))
+                self.assertIn('접근 불가 링크 1건 건너뜀', store.get(rendered['prefix']+'/email.txt').decode())
+
+    def test_source_check_rejects_unaccounted_or_nonterminal_skips(self):
+        manifest = dict(traversal_complete=True, interval_closed=True, errors=0, collected=1, candidates=2,
+                        start_inclusive=DAY+'T00:00:00+08:00', end_exclusive='2026-11-23T00:00:00+08:00')
+        self.assertFalse(job.check_source(manifest, [ARTICLE], DAY))
+        manifest.update(skipped_count=1, skipped_articles=[dict(stage='article', http_status=404)])
+        self.assertTrue(job.check_source(manifest, [ARTICLE], DAY))
+        manifest['skipped_articles'][0]['http_status'] = 503
+        self.assertFalse(job.check_source(manifest, [ARTICLE], DAY))
+
+    def test_all_unavailable_links_produce_audited_empty_report(self):
+        store = Store()
+        response = requests.Response()
+        response.status_code = 404
+        item = dict(id='1034019', url='https://www.ithome.com/1/034/019.htm')
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(job.crawler, 'discover', return_value=([item], 'crossed_start_boundary', 1)), \
+                patch.object(job.crawler.Client, 'request', side_effect=requests.HTTPError('missing', response=response)), \
+                patch.object(job, 'OpenAI', return_value=Runner()), \
+                patch.object(Runner, 'call_many', side_effect=AssertionError('No articles to translate')), \
+                contextlib.redirect_stdout(io.StringIO()):
+            report = job.build_report(store, DAY, Path(tmp))
+        self.assertTrue(report['complete'])
+        self.assertIn('링크가 모두 HTTP 404/410', store.get(report['prefix']+'/email.txt').decode())
+        with patch.object(job, 'smtp_send') as send:
+            self.assertEqual(job.deliver(store, DAY, report, ['reader@example.com']), 0)
+            self.assertEqual(send.call_count, 1)
+
     def test_draft_does_not_replace_daily_and_can_be_rendered_without_model(self):
         store = Store()
         original = build(store)
